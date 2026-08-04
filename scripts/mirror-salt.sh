@@ -6,15 +6,19 @@
 #
 # dists/ metadata is copied verbatim (recursively, including by-hash/) since
 # apt hashes it against the signed Release file. pool/ is NOT mirrored in
-# full - only the .deb for the current latest version of each package in
-# $PACKAGES is fetched, since apt always resolves to the newest version
-# and never requests older pool entries.
+# full - only the .deb for the current latest version of $ROOT_PACKAGES and
+# their transitive same-repo dependencies (resolve_salt_deps.py walks the
+# Depends/Pre-Depends graph, stopping at names not present in this repo,
+# e.g. dctrl-tools/debconf which come from the OS archive instead). This
+# way a future salt-minion release that grows a new same-repo dependency
+# gets mirrored automatically instead of 404ing at install time.
 set -euo pipefail
 
 BASE_URL="${BASE_URL:-https://packages.broadcom.com/artifactory/saltproject-deb}"
 DIST="${DIST:-stable}"
 ARCH="${ARCH:-amd64}"
-PACKAGES=(salt-minion salt-common)
+ROOT_PACKAGES=(salt-minion)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 OUT_DIR="${1:?usage: mirror-salt.sh <output-dir>}"
 mkdir -p "$OUT_DIR"
@@ -39,37 +43,21 @@ find "$DISTS_DIR/main/binary-$ARCH" -name "index.html*" -delete
 PACKAGES_FILE="$DISTS_DIR/main/binary-$ARCH/Packages"
 [ -f "$PACKAGES_FILE" ] || { echo "Packages file missing after mirror" >&2; exit 1; }
 
-echo "==> Resolving latest version + Filename for: ${PACKAGES[*]}"
+echo "==> Resolving dependency closure for: ${ROOT_PACKAGES[*]}"
+RESOLVED=$(python3 "$SCRIPT_DIR/resolve_salt_deps.py" "$PACKAGES_FILE" "$(IFS=,; echo "${ROOT_PACKAGES[*]}")")
+
 VERSIONS_FILE="$OUT_DIR/MIRRORED_VERSIONS"
 : > "$VERSIONS_FILE"
 
-for pkg in "${PACKAGES[@]}"; do
-    best_version=""
-    best_filename=""
-    while IFS= read -r -d '' block; do
-        name=$(printf '%s' "$block" | sed -n 's/^Package: //p' | head -1)
-        [ "$name" = "$pkg" ] || continue
-        version=$(printf '%s' "$block" | sed -n 's/^Version: //p' | head -1)
-        filename=$(printf '%s' "$block" | sed -n 's/^Filename: //p' | head -1)
-        [ -n "$version" ] || continue
-        if [ -z "$best_version" ] || dpkg --compare-versions "$version" gt "$best_version"; then
-            best_version="$version"
-            best_filename="$filename"
-        fi
-    done < <(awk -v RS='\n\n' '{printf "%s\0", $0}' "$PACKAGES_FILE")
+while IFS='=' read -r pkg version filename; do
+    [ -n "$pkg" ] || continue
+    echo "==> Mirroring $pkg: $version ($filename)"
+    echo "$pkg=$version" >> "$VERSIONS_FILE"
 
-    if [ -z "$best_version" ]; then
-        echo "Package $pkg not found in $PACKAGES_FILE" >&2
-        exit 1
-    fi
-
-    echo "==> Latest $pkg: $best_version ($best_filename)"
-    echo "$pkg=$best_version" >> "$VERSIONS_FILE"
-
-    dest="$OUT_DIR/$best_filename"
+    dest="$OUT_DIR/$filename"
     mkdir -p "$(dirname "$dest")"
-    curl -fsSL "$BASE_URL/$best_filename" -o "$dest"
-done
+    curl -fsSL "$BASE_URL/$filename" -o "$dest"
+done <<< "$RESOLVED"
 
 sort -o "$VERSIONS_FILE" "$VERSIONS_FILE"
 echo "==> Done. Staged tree at $OUT_DIR:"
