@@ -1,0 +1,57 @@
+name: Mirror salt-minion apt repo
+
+on:
+  schedule:
+    - cron: '0 0 1 1 *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout scripts
+        uses: actions/checkout@v4
+        with:
+          path: src
+
+      - name: Checkout gh-pages
+        uses: actions/checkout@v4
+        with:
+          ref: gh-pages
+          path: gh-pages
+
+      - name: Mirror latest salt-minion + salt-common
+        run: src/scripts/mirror-salt.sh "$RUNNER_TEMP/stage"
+
+      - name: Publish if the mirrored version changed
+        run: |
+          set -euo pipefail
+          TARGET="gh-pages/packages/salt/ubuntu"
+          NEW_VERSIONS="$RUNNER_TEMP/stage/MIRRORED_VERSIONS"
+
+          if [ -f "$TARGET/MIRRORED_VERSIONS" ] && diff -q "$TARGET/MIRRORED_VERSIONS" "$NEW_VERSIONS" >/dev/null; then
+            echo "No version change ($(tr '\n' ' ' < "$NEW_VERSIONS")) - nothing to publish."
+            exit 0
+          fi
+
+          rm -rf "$TARGET"
+          mkdir -p "$TARGET"
+          cp -r "$RUNNER_TEMP"/stage/. "$TARGET"/
+
+          cd gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add packages/salt/ubuntu
+          git commit -m "Mirror salt packages: $(tr '\n' ' ' < packages/salt/ubuntu/MIRRORED_VERSIONS)"
+          git push origin gh-pages
+
+          TAG="salt-minion-$(sed -n 's/^salt-minion=//p' packages/salt/ubuntu/MIRRORED_VERSIONS)"
+          if git rev-parse "$TAG" >/dev/null 2>&1; then
+            echo "Tag $TAG already exists, skipping."
+          else
+            git tag "$TAG"
+            git push origin "$TAG"
+          fi
